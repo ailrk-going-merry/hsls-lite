@@ -1,0 +1,36 @@
+# Compiled object files
+*.o
+*.obj
+
+# Compiled dynamic libraries
+*.so
+*.so.*
+*.dll
+*.dylib
+
+# Compiled static libraries
+*.a
+*.lib
+
+# Executables
+*.exe
+*.out
+*.app
+*.elf
+
+# Debug and profiling
+*.dSYM/
+*.prof
+*.gcda
+*.gcno
+*.gcov
+*.gprof
+*.stackdump
+
+compile_commands.json
+
+# Build directories
+dist/
+*.comb
+.cache/
+result
