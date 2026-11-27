@@ -21,19 +21,19 @@ int main(int argc, char **argv) {
     TSCtx ts = {0};
     TS_Init(&ts);
 
-    /* parse flags: --debug opens /tmp/hsls-lite.log; remaining arg = mhs path */
-    String8 mhs_path = Str8Lit("mhs");
+    /* parse flags: --debug opens /tmp/hsls-lite.log; remaining arg = ghci path */
+    String8 ghci_path = Str8Lit("ghci");
     for (int i = 1; i < argc; i++) {
         String8 arg = Str8C(argv[i]);
         if (Str8Match(arg, Str8Lit("--debug"))) {
             i32 fd = OS_FileOpenAppend(Str8Lit("/tmp/hsls-lite.log"));
             if (fd >= 0) RPC_DebugInit(fd);
         } else {
-            mhs_path = arg;
+            ghci_path = arg;
         }
     }
 
-    LSP_Init(&ts, perm_arena, mhs_path);
+    LSP_Init(&ts, perm_arena, ghci_path);
 
     for (;;) {
         ArenaClear(req_arena);

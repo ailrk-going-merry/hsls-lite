@@ -13,7 +13,7 @@ srcs := "src/base/base_arena.c \
          src/lsp/rpc.c \
          src/lsp/document.c \
          src/lsp/symbols.c \
-         src/lsp/mhs_session.c \
+         src/lsp/ghci_session.c \
          src/lsp/index.c \
          src/lsp/lsp.c \
          src/ts/ts.c \

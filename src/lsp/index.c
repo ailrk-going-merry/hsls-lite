@@ -1,6 +1,6 @@
 #include "index.h"
 #include "symbols.h"
-#include "mhs_session.h"
+#include "ghci_session.h"
 #include "../os/os.h"
 
 #define IDX_SYM_CAP_INIT   1024
@@ -76,7 +76,7 @@ static void index_file_cb(String8 path, void *ctx) {
     String8 src     = OS_FileRead(g_idx_arena, path);
     if (!src.size) return;
 
-    String8 mod_name = MhsSession_ModuleName(g_idx_arena, src, uri);
+    String8 mod_name = GhciSession_ModuleName(g_idx_arena, src, uri);
 
     TSTree *tree = TS_Parse(g_idx_ts, src);
     if (!tree) return;

@@ -18,23 +18,6 @@
         "type": "github"
       }
     },
-    "microhs-src": {
-      "flake": false,
-      "locked": {
-        "lastModified": 1794946307,
-        "narHash": "sha256-b5cmdXiNM/FczC+n/s4wytqrP7igMO5XAh0kNkcpQJ8=",
-        "owner": "augustss",
-        "repo": "MicroHs",
-        "rev": "3346ca96fad1c701c55dd263b01975969a676278",
-        "type": "github"
-      },
-      "original": {
-        "owner": "augustss",
-        "ref": "v0.17.0.0",
-        "repo": "MicroHs",
-        "type": "github"
-      }
-    },
     "nixpkgs": {
       "locked": {
         "lastModified": 1773705440,
@@ -54,7 +37,6 @@
     "root": {
       "inputs": {
         "flake-utils": "flake-utils",
-        "microhs-src": "microhs-src",
         "nixpkgs": "nixpkgs"
       }
     },

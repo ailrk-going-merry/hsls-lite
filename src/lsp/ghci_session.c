@@ -1,28 +1,29 @@
-#include "mhs_session.h"
+#include "ghci_session.h"
 #include "../os/os.h"
+#include "../os/os_thread.h"
 
 #include <poll.h>
 #include <sys/wait.h>
 
-#define READY_POLL_MS      100   /* quick check: is the banner ready yet? */
-#define QUERY_TIMEOUT_MS  3000
-#define READ_BUF_SIZE     8192
+#define READY_TIMEOUT_MS  10000
+#define QUERY_TIMEOUT_MS   5000
+#define READ_BUF_SIZE      65536
 
-/* mhs REPL prompt in --stdin mode ends each section with "\nmhs> " */
-static char const g_prompt[]  = "\nmhs> ";
-static usize const g_plen     = 6;
+/* prompt set at startup; every command response ends with this */
+static char  const g_prompt[] = "\n>>>\n";
+static usize const g_plen     = 5;
 
-global Arena    *g_session_arena;
-global String8   g_mhs_path;
-global MhsSession g_sessions[MHS_SESSION_MAX];
+global Arena       *g_session_arena;
+global String8      g_ghci_path;
+global GhciSession  g_sessions[GHCI_SESSION_MAX];
 
-void MhsSessionStore_Init(Arena *arena, String8 mhs_path) {
+void GhciSessionStore_Init(Arena *arena, String8 ghci_path) {
     g_session_arena = arena;
-    g_mhs_path      = mhs_path;
+    g_ghci_path     = ghci_path;
     MemZero(g_sessions, sizeof(g_sessions));
 }
 
-/* accumulate bytes from fd until "\nmhs> " appears at the end or timeout */
+/* accumulate bytes from fd until "\n>>>\n" appears at the end or timeout */
 static String8 read_until_prompt(i32 fd, Arena *arena, i32 timeout_ms) {
     u8    buf[READ_BUF_SIZE];
     usize total = 0;
@@ -47,76 +48,88 @@ static String8 read_until_prompt(i32 fd, Arena *arena, i32 timeout_ms) {
     return Str8(dest, result_len);
 }
 
-static void session_kill(MhsSession *s) {
+static void session_kill(GhciSession *s) {
     OS_WriteAll(s->stdin_fd, Str8Lit(":quit\n"));
     OS_ProcKill((OS_ProcHandle){ s->pid, s->stdin_fd, s->stdout_fd });
     s->live     = b_false;
     s->stdin_fd = s->stdout_fd = -1;
 }
 
-static b32 session_start(MhsSession *s, String8 src_dir, String8 module_name) {
-    ArenaTemp scratch = ScratchGet(&g_session_arena, 1);
-
+static b32 session_start(GhciSession *s, String8 src_dir, String8 first_file) {
+    ArenaTemp scratch = ScratchGet(null, 0);
     String8 iflag = Str8Cat2(scratch.arena, Str8Lit("-i"), src_dir);
     String8 argv[] = {
-        Str8Lit("--stdin"),
-        Str8Lit("--interactive"),
+        Str8Lit("-v0"),
+        Str8Lit("-fno-code"),
         iflag,
-        module_name,
+        first_file,
     };
 
-    OS_ProcHandle h = OS_ProcSpawn(g_mhs_path, argv, ArrayCount(argv));
+    OS_ProcHandle h = OS_ProcSpawn(g_ghci_path, argv, ArrayCount(argv));
     ScratchRelease(scratch);
-
     if (h.pid < 0) return b_false;
 
-    s->live        = b_true;
-    s->ready       = b_false;  /* banner drained lazily on first query */
-    s->src_dir     = Str8Copy(g_session_arena, src_dir);
-    s->module_name = Str8Copy(g_session_arena, module_name);
-    s->pid         = h.pid;
-    s->stdin_fd    = h.stdin_fd;
-    s->stdout_fd   = h.stdout_fd;
+    s->live      = b_true;
+    s->ready     = b_false;
+    s->src_dir   = Str8Copy(g_session_arena, src_dir);
+    s->pid       = h.pid;
+    s->stdin_fd  = h.stdin_fd;
+    s->stdout_fd = h.stdout_fd;
+    s->mutex     = OS_MutexAlloc();
+
+    /* switch to an unambiguous prompt before any queries */
+    OS_WriteAll(s->stdin_fd, Str8Lit(":set prompt \"\\n>>>\\n\"\n"));
 
     return b_true;
 }
 
-MhsSession *MhsSession_GetOrStart(String8 src_dir, String8 module_name) {
-    for (u32 i = 0; i < MHS_SESSION_MAX; i++) {
-        MhsSession *s = &g_sessions[i];
+GhciSession *GhciSession_GetOrStart(String8 src_dir, String8 first_file) {
+    for (u32 i = 0; i < GHCI_SESSION_MAX; i++) {
+        GhciSession *s = &g_sessions[i];
         if (s->live && Str8Match(s->src_dir, src_dir)) return s;
     }
-    for (u32 i = 0; i < MHS_SESSION_MAX; i++) {
-        MhsSession *s = &g_sessions[i];
+    if (!first_file.size) return null;
+    for (u32 i = 0; i < GHCI_SESSION_MAX; i++) {
+        GhciSession *s = &g_sessions[i];
         if (!s->live) {
-            session_start(s, src_dir, module_name);
+            session_start(s, src_dir, first_file);
             return s->live ? s : null;
         }
     }
     return null;
 }
 
-void MhsSession_Restart(MhsSession *s, String8 module_name) {
-    if (!s) return;
-    String8 src_dir = s->src_dir;
-    if (s->live) session_kill(s);
-    s->ready = b_false;
-    session_start(s, src_dir, module_name);
-}
-
-String8 MhsSession_Type(MhsSession *s, Arena *arena, String8 word) {
+String8 GhciSession_Reload(GhciSession *s, Arena *arena) {
     if (!s || !s->live) return Str8(null, 0);
 
-    /* drain startup banner if not yet done; return null if still loading */
+    OS_MutexLock(s->mutex);
+
     if (!s->ready) {
         ArenaTemp tmp = ScratchGet(&arena, 1);
-        read_until_prompt(s->stdout_fd, tmp.arena, READY_POLL_MS);
+        read_until_prompt(s->stdout_fd, tmp.arena, READY_TIMEOUT_MS);
         ScratchRelease(tmp);
-
-        struct pollfd pfd = { s->stdout_fd, POLLIN, 0 };
-        if (poll(&pfd, 1, 0) > 0) return Str8(null, 0); /* still data buffered */
         s->ready = b_true;
     }
+
+    OS_WriteAll(s->stdin_fd, Str8Lit(":reload\n"));
+    String8 out = read_until_prompt(s->stdout_fd, arena, QUERY_TIMEOUT_MS);
+
+    if (out.size == 0) {
+        int st;
+        if (waitpid((pid_t)s->pid, &st, WNOHANG) == (pid_t)s->pid)
+            s->live = b_false;
+    }
+
+    OS_MutexUnlock(s->mutex);
+    return out;
+}
+
+String8 GhciSession_Type(GhciSession *s, Arena *arena, String8 word) {
+    if (!s || !s->live) return Str8(null, 0);
+
+    /* don't block hover — if GHCi is busy or not yet ready, return nothing */
+    if (!OS_MutexTryLock(s->mutex)) return Str8(null, 0);
+    if (!s->ready) { OS_MutexUnlock(s->mutex); return Str8(null, 0); }
 
     ArenaTemp scratch = ScratchGet(&arena, 1);
     String8 cmd = Str8Cat3(scratch.arena, Str8Lit(":type "), word, Str8Lit("\n"));
@@ -125,28 +138,29 @@ String8 MhsSession_Type(MhsSession *s, Arena *arena, String8 word) {
 
     String8 resp = read_until_prompt(s->stdout_fd, arena, QUERY_TIMEOUT_MS);
 
-    /* if nothing came back the process likely died */
     if (resp.size == 0) {
         int st;
         if (waitpid((pid_t)s->pid, &st, WNOHANG) == (pid_t)s->pid)
             s->live = b_false;
+        OS_MutexUnlock(s->mutex);
         return Str8(null, 0);
     }
 
+    OS_MutexUnlock(s->mutex);
+
     resp = Str8Trim(resp);
-    if (resp.size == 0)                                    return Str8(null, 0);
-    if (Str8HasPrefix(resp, Str8Lit("error:")))            return Str8(null, 0);
-    if (Str8HasPrefix(resp, Str8Lit("no location:")))      return Str8(null, 0);
+    if (!resp.size) return Str8(null, 0);
+    if (Str8HasPrefix(resp, Str8Lit("<interactive>"))) return Str8(null, 0);
 
     return resp;
 }
 
-void MhsSession_Stop(MhsSession *s) {
+void GhciSession_Stop(GhciSession *s) {
     if (!s || !s->live) return;
     session_kill(s);
 }
 
-String8 MhsSession_SrcDir(Arena *arena, String8 uri) {
+String8 GhciSession_SrcDir(Arena *arena, String8 uri) {
     String8 path = Str8HasPrefix(uri, Str8Lit("file://"))
                    ? Str8Skip(uri, 7) : uri;
     usize slash = 0;
@@ -156,8 +170,7 @@ String8 MhsSession_SrcDir(Arena *arena, String8 uri) {
     return Str8Copy(arena, Str8Prefix(path, slash));
 }
 
-String8 MhsSession_ModuleName(Arena *arena, String8 src, String8 uri) {
-    /* scan source for "module <Name>" at start of a line */
+String8 GhciSession_ModuleName(Arena *arena, String8 src, String8 uri) {
     String8 kw = Str8Lit("module ");
     b32 at_line_start = b_true;
     for (usize i = 0; i + kw.size <= src.size; i++) {
@@ -166,17 +179,12 @@ String8 MhsSession_ModuleName(Arena *arena, String8 src, String8 uri) {
             usize end = 0;
             while (end < rest.size &&
                    rest.str[end] != ' '  && rest.str[end] != '(' &&
-                   rest.str[end] != '\n' && rest.str[end] != '\r') {
-                end++;
-            }
+                   rest.str[end] != '\n' && rest.str[end] != '\r') end++;
             if (end > 0) return Str8Copy(arena, Str8Prefix(rest, end));
         }
         at_line_start = (src.str[i] == '\n');
     }
-
-    /* fall back to filename stem from URI */
-    String8 path = Str8HasPrefix(uri, Str8Lit("file://"))
-                   ? Str8Skip(uri, 7) : uri;
+    String8 path = Str8HasPrefix(uri, Str8Lit("file://")) ? Str8Skip(uri, 7) : uri;
     usize slash = 0;
     for (usize i = path.size; i > 0; i--) {
         if (path.str[i-1] == '/') { slash = i; break; }

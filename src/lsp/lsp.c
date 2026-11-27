@@ -1,23 +1,20 @@
 #include "lsp.h"
 #include "document.h"
 #include "symbols.h"
-#include "mhs_session.h"
+#include "ghci_session.h"
 #include "index.h"
 #include "../os/os.h"
 #include "../os/os_thread.h"
 #include "../json/json.h"
 
 global TSCtx   *g_ts;
-global String8  g_mhs_path;
 global Arena   *g_perm_arena;
 global String8  g_root_uri;
-global String8  g_shadow_dir; /* /tmp/hsls-lite-<pid>, created once at init */
 
 /* ---- background diagnostics worker ---- */
 
 typedef struct {
     String8 uri;
-    String8 content;
 } DiagItem;
 
 typedef struct {
@@ -34,8 +31,7 @@ global DiagWorker g_diag_worker;
 
 /* ---- diagnostics ---- */
 
-static void publish_diagnostics(Arena *arena, String8 uri, String8 content,
-                                DiagItem *all, u32 all_count);
+static void publish_diagnostics(Arena *arena, String8 uri, String8 ghci_out);
 
 /* snapshot all currently open documents and wake the worker */
 static void diag_post_all(void) {
@@ -47,8 +43,7 @@ static void diag_post_all(void) {
     g_diag_worker.item_count = 0;
     for (u32 i = 0; i < count; i++) {
         DiagItem *item = &g_diag_worker.items[i];
-        item->uri     = Str8Copy(g_diag_worker.arena, docs[i]->uri);
-        item->content = Str8Copy(g_diag_worker.arena, docs[i]->content);
+        item->uri = Str8Copy(g_diag_worker.arena, docs[i]->uri);
         g_diag_worker.item_count++;
     }
     g_diag_worker.has_pending = b_true;
@@ -71,7 +66,7 @@ static void diag_worker_fn(void *ctx) {
         OS_MutexUnlock(g_diag_worker.mutex);
 
         /* debounce */
-        OS_SleepMs(300);
+        OS_SleepMs(200);
 
         /* grab snapshot of all pending items */
         OS_MutexLock(g_diag_worker.mutex);
@@ -81,16 +76,33 @@ static void diag_worker_fn(void *ctx) {
         }
         u32       count = g_diag_worker.item_count;
         DiagItem *items = PushArray(work_arena, DiagItem, count);
-        for (u32 i = 0; i < count; i++) {
-            items[i].uri     = Str8Copy(work_arena, g_diag_worker.items[i].uri);
-            items[i].content = Str8Copy(work_arena, g_diag_worker.items[i].content);
-        }
+        for (u32 i = 0; i < count; i++)
+            items[i].uri = Str8Copy(work_arena, g_diag_worker.items[i].uri);
         g_diag_worker.has_pending = b_false;
         OS_MutexUnlock(g_diag_worker.mutex);
 
-        for (u32 i = 0; i < count; i++)
-            publish_diagnostics(work_arena, items[i].uri, items[i].content,
-                                items, count);
+        /* reload once per unique src_dir, publish diagnostics per uri */
+        for (u32 i = 0; i < count; i++) {
+            String8 src_dir = GhciSession_SrcDir(work_arena, items[i].uri);
+
+            b32 done = b_false;
+            for (u32 j = 0; j < i; j++) {
+                String8 sd = GhciSession_SrcDir(work_arena, items[j].uri);
+                if (Str8Match(sd, src_dir)) { done = b_true; break; }
+            }
+            if (done) continue;
+
+            String8 file_path = Str8HasPrefix(items[i].uri, Str8Lit("file://"))
+                                ? Str8Skip(items[i].uri, 7) : items[i].uri;
+            GhciSession *s = GhciSession_GetOrStart(src_dir, file_path);
+            String8 out = s ? GhciSession_Reload(s, work_arena) : Str8(null, 0);
+
+            for (u32 j = 0; j < count; j++) {
+                String8 sd = GhciSession_SrcDir(work_arena, items[j].uri);
+                if (!Str8Match(sd, src_dir)) continue;
+                publish_diagnostics(work_arena, items[j].uri, out);
+            }
+        }
 
         ArenaClear(work_arena);
     }
@@ -103,98 +115,119 @@ static String8 uri_basename(String8 uri) {
     return Str8(uri.str + i, uri.size - i);
 }
 
-/* mhs 0.17+ format: FILE:LINE:COL: error: MSG */
-static void publish_diagnostics(Arena *arena, String8 uri, String8 content,
-                                DiagItem *all, u32 all_count) {
-    ArenaTemp scratch  = ScratchGet(&arena, 1);
-
-    String8 src_dir    = MhsSession_SrcDir(scratch.arena, uri);
-    /* hidden shadow dir: in-memory versions of open files go here so mhs
-       resolves cross-file imports against unsaved buffers, not stale disk */
-    String8 shadow_dir = g_shadow_dir;
-
-    /* populate shadow dir with in-memory content of every other open file
-       in the same src_dir, so they shadow the on-disk versions for imports */
-    for (u32 i = 0; i < all_count; i++) {
-        if (Str8Match(all[i].uri, uri)) continue;
-        String8 fi_src_dir = MhsSession_SrcDir(scratch.arena, all[i].uri);
-        if (!Str8Match(fi_src_dir, src_dir)) continue;
-        String8 name      = uri_basename(all[i].uri);
-        String8 shadow_fp = Str8Cat3(scratch.arena, shadow_dir, Str8Lit("/"), name);
-        OS_FileWrite(shadow_fp, all[i].content);
-    }
-
-    /* target file goes into shadow dir as a hidden temp name */
-    String8 tmp_path = Str8Cat2(scratch.arena, shadow_dir,
-                                Str8Lit("/.hsls_lite_check.hs"));
-    OS_FileWrite(tmp_path, content);
-
-    /* shadow_dir first so in-memory files shadow disk; src_dir as fallback
-       for modules not currently open */
-    String8 ipath = Str8Cat3(scratch.arena, shadow_dir, Str8Lit(":"), src_dir);
-    String8 iflag = Str8Cat2(scratch.arena, Str8Lit("-i"), ipath);
-    String8 argv[] = { iflag, tmp_path };
-    OS_ProcResult res = OS_ProcRun(scratch.arena, g_mhs_path,
-                                   argv, 2, Str8(null, 0));
+/*
+ * Parse GHCi reload output for diagnostics belonging to uri.
+ * GHCi format: path:line:col[-endcol]: (error|warning)[...]:
+ *                  message line(s)
+ */
+static void publish_diagnostics(Arena *arena, String8 uri, String8 ghci_out) {
+    String8 file_path = Str8HasPrefix(uri, Str8Lit("file://"))
+                        ? Str8Skip(uri, 7) : uri;
 
     JSONBuilder diag_arr;
     JSON_BuildInit(&diag_arr, arena);
     JSON_ArrBegin(&diag_arr);
 
-    if (res.code != 0) {
-        String8 src = res.err;
-        while (src.size > 0) {
-            usize nl   = Str8FindByte(src, '\n');
-            String8 ln = nl == ~(usize)0 ? src : Str8Prefix(src, nl);
-            src = nl == ~(usize)0 ? Str8(null, 0) : Str8Skip(src, nl + 1);
+    String8 src = ghci_out;
+    while (src.size > 0) {
+        usize nl   = Str8FindByte(src, '\n');
+        String8 ln = (nl == ~(usize)0) ? src : Str8Prefix(src, nl);
+        src = (nl == ~(usize)0) ? Str8(null, 0) : Str8Skip(src, nl + 1);
 
-            /* expect line to start with the temp file path */
-            if (!Str8HasPrefix(ln, tmp_path)) continue;
-            String8 rest = Str8Skip(ln, tmp_path.size);
+        /* skip blank lines and indented continuation lines */
+        if (!ln.size || ln.str[0] == ' ' || ln.str[0] == '\t') continue;
 
-            /* :LINE:COL: error: MSG */
-            if (rest.size == 0 || rest.str[0] != ':') continue;
-            rest = Str8Skip(rest, 1);
-
-            usize c1 = Str8FindByte(rest, ':');
-            if (c1 == ~(usize)0) continue;
-            i64 row = Str8ToI64(Str8Prefix(rest, c1)) - 1;
-            rest = Str8Skip(rest, c1 + 1);
-
-            usize c2 = Str8FindByte(rest, ':');
-            if (c2 == ~(usize)0) continue;
-            i64 col = Str8ToI64(Str8Prefix(rest, c2)) - 1;
-            rest = Str8Skip(rest, c2 + 1);
-
-            /* " error: " or " warning: " */
-            usize ep = Str8FindSubstr(rest, Str8Lit(" error: "));
-            if (ep == ~(usize)0) continue;
-            String8 msg = Str8Skip(rest, ep + 8);
-
-            if (row < 0) row = 0;
-            if (col < 0) col = 0;
-
-            JSON_ObjBegin(&diag_arr);
-                JSON_KeyObjBegin(&diag_arr, Str8Lit("range"));
-                    JSON_KeyObjBegin(&diag_arr, Str8Lit("start"));
-                        JSON_KeyI64(&diag_arr, Str8Lit("line"),      row);
-                        JSON_KeyI64(&diag_arr, Str8Lit("character"), col);
-                    JSON_ObjEnd(&diag_arr);
-                    JSON_KeyObjBegin(&diag_arr, Str8Lit("end"));
-                        JSON_KeyI64(&diag_arr, Str8Lit("line"),      row);
-                        JSON_KeyI64(&diag_arr, Str8Lit("character"), col);
-                    JSON_ObjEnd(&diag_arr);
-                JSON_ObjEnd(&diag_arr);
-                JSON_KeyI64(&diag_arr, Str8Lit("severity"), 1);
-                JSON_KeyStr(&diag_arr, Str8Lit("message"),  msg);
-            JSON_ObjEnd(&diag_arr);
+        /* find first colon followed by digits: marks path/line boundary */
+        usize colon1 = ~(usize)0;
+        for (usize k = 1; k < ln.size; k++) {
+            if (ln.str[k] == ':' && k + 1 < ln.size &&
+                ln.str[k+1] >= '0' && ln.str[k+1] <= '9') {
+                colon1 = k; break;
+            }
         }
-    }
-    JSON_ArrEnd(&diag_arr);
+        if (colon1 == ~(usize)0) continue;
 
+        /* check path matches our file (exact, then basename fallback) */
+        String8 path = Str8Prefix(ln, colon1);
+        if (!Str8Match(path, file_path)) {
+            if (!Str8Match(uri_basename(path), uri_basename(file_path))) continue;
+        }
+
+        String8 rest = Str8Skip(ln, colon1 + 1);
+
+        /* parse line number */
+        usize c2 = Str8FindByte(rest, ':');
+        if (c2 == ~(usize)0) continue;
+        i64 row = Str8ToI64(Str8Prefix(rest, c2)) - 1;
+        rest = Str8Skip(rest, c2 + 1);
+
+        /* parse col number, strip optional -endcol range */
+        usize c3 = Str8FindByte(rest, ':');
+        if (c3 == ~(usize)0) continue;
+        String8 col_part = Str8Prefix(rest, c3);
+        usize dash = Str8FindByte(col_part, '-');
+        if (dash != ~(usize)0) col_part = Str8Prefix(col_part, dash);
+        i64 col = Str8ToI64(col_part) - 1;
+        rest = Str8Skip(rest, c3 + 1);
+
+        /* rest: " error[...]: msg" or " warning[...]: msg" */
+        while (rest.size > 0 && rest.str[0] == ' ') rest = Str8Skip(rest, 1);
+
+        i64 severity;
+        if      (Str8HasPrefix(rest, Str8Lit("error")))   severity = 1;
+        else if (Str8HasPrefix(rest, Str8Lit("warning"))) severity = 2;
+        else continue;
+
+        usize sc = Str8FindByte(rest, ':');
+        if (sc == ~(usize)0) continue;
+        rest = Str8Skip(rest, sc + 1);
+        while (rest.size > 0 && rest.str[0] == ' ') rest = Str8Skip(rest, 1);
+
+        /* collect single-line message and any indented continuation lines */
+        ArenaTemp scratch = ScratchGet(&arena, 1);
+        String8List msg_lines = {0};
+        if (rest.size > 0) Str8ListPush(scratch.arena, &msg_lines, rest);
+
+        while (src.size > 0) {
+            usize nnl   = Str8FindByte(src, '\n');
+            String8 nln = (nnl == ~(usize)0) ? src : Str8Prefix(src, nnl);
+            if (nln.size == 0 || nln.str[0] == ' ' || nln.str[0] == '\t') {
+                src = (nnl == ~(usize)0) ? Str8(null, 0) : Str8Skip(src, nnl + 1);
+                String8 stripped = Str8Trim(nln);
+                if (stripped.size > 0)
+                    Str8ListPush(scratch.arena, &msg_lines, stripped);
+            } else {
+                break;
+            }
+        }
+
+        String8 msg = msg_lines.node_count > 0
+                      ? Str8ListJoin(arena, &msg_lines, Str8Lit("\n"))
+                      : Str8Lit("error");
+        ScratchRelease(scratch);
+
+        if (row < 0) row = 0;
+        if (col < 0) col = 0;
+
+        JSON_ObjBegin(&diag_arr);
+            JSON_KeyObjBegin(&diag_arr, Str8Lit("range"));
+                JSON_KeyObjBegin(&diag_arr, Str8Lit("start"));
+                    JSON_KeyI64(&diag_arr, Str8Lit("line"),      row);
+                    JSON_KeyI64(&diag_arr, Str8Lit("character"), col);
+                JSON_ObjEnd(&diag_arr);
+                JSON_KeyObjBegin(&diag_arr, Str8Lit("end"));
+                    JSON_KeyI64(&diag_arr, Str8Lit("line"),      row);
+                    JSON_KeyI64(&diag_arr, Str8Lit("character"), col);
+                JSON_ObjEnd(&diag_arr);
+            JSON_ObjEnd(&diag_arr);
+            JSON_KeyI64(&diag_arr, Str8Lit("severity"), severity);
+            JSON_KeyStr(&diag_arr, Str8Lit("message"),  msg);
+        JSON_ObjEnd(&diag_arr);
+    }
+
+    JSON_ArrEnd(&diag_arr);
     String8 diags_json = JSON_BuildFinish(arena, &diag_arr);
 
-    /* build notification */
     JSONBuilder b;
     JSON_BuildInit(&b, arena);
     JSON_ObjBegin(&b);
@@ -206,18 +239,6 @@ static void publish_diagnostics(Arena *arena, String8 uri, String8 content,
             JSON_KeyRaw(&b, Str8Lit("diagnostics"), diags_json);
         JSON_ObjEnd(&b);
     JSON_ObjEnd(&b);
-
-    OS_FileDelete(tmp_path);
-    /* clean up shadow copies of dependency files */
-    for (u32 i = 0; i < all_count; i++) {
-        if (Str8Match(all[i].uri, uri)) continue;
-        String8 fi_src_dir = MhsSession_SrcDir(scratch.arena, all[i].uri);
-        if (!Str8Match(fi_src_dir, src_dir)) continue;
-        String8 name      = uri_basename(all[i].uri);
-        String8 shadow_fp = Str8Cat3(scratch.arena, shadow_dir, Str8Lit("/"), name);
-        OS_FileDelete(shadow_fp);
-    }
-    ScratchRelease(scratch);
     RPC_Write(JSON_BuildFinish(arena, &b));
 }
 
@@ -333,10 +354,11 @@ static void handle_did_open(Arena *arena, RPCMessage *msg) {
     Document *doc = DocStore_Open(uri, text, version);
     doc_reparse(arena, doc);
 
-    ArenaTemp scratch = ScratchGet(&arena, 1);
-    String8 src_dir = MhsSession_SrcDir(scratch.arena, uri);
-    String8 module  = MhsSession_ModuleName(scratch.arena, text, uri);
-    MhsSession_GetOrStart(src_dir, module);
+    ArenaTemp scratch    = ScratchGet(&arena, 1);
+    String8   src_dir    = GhciSession_SrcDir(scratch.arena, uri);
+    String8   file_path  = Str8HasPrefix(uri, Str8Lit("file://"))
+                           ? Str8Skip(uri, 7) : uri;
+    GhciSession_GetOrStart(src_dir, file_path);
 
     /* if initialize didn't give us a root, build the index from this file's
        directory — happens when the client sends rootUri: null */
@@ -361,21 +383,13 @@ static void handle_did_change(Arena *arena, RPCMessage *msg) {
 
     Document *doc = DocStore_Update(uri, text, version);
     doc_reparse(arena, doc);
-    diag_post_all();
 }
 
 static void handle_did_save(Arena *arena, RPCMessage *msg) {
+    Unused(arena);
     JSONValue *td  = JSON_GetLit(msg->params, "textDocument");
     String8    uri = JSON_AsStr(JSON_GetLit(td, "uri"));
-    Document  *doc = DocStore_Get(uri);
-    if (!doc) return;
-
-    ArenaTemp scratch = ScratchGet(&arena, 1);
-    String8     src_dir = MhsSession_SrcDir(scratch.arena, uri);
-    String8     module  = MhsSession_ModuleName(scratch.arena, doc->content, uri);
-    MhsSession *session = MhsSession_GetOrStart(src_dir, module);
-    if (session) MhsSession_Restart(session, module);
-    ScratchRelease(scratch);
+    if (!DocStore_Get(uri)) return;
 
     diag_post_all();
 
@@ -386,10 +400,10 @@ static void handle_did_close(Arena *arena, RPCMessage *msg) {
     JSONValue *td  = JSON_GetLit(msg->params, "textDocument");
     String8    uri = JSON_AsStr(JSON_GetLit(td, "uri"));
 
-    ArenaTemp   scratch = ScratchGet(&arena, 1);
-    String8     src_dir = MhsSession_SrcDir(scratch.arena, uri);
-    MhsSession *session = MhsSession_GetOrStart(src_dir, Str8(null, 0));
-    if (session) MhsSession_Stop(session);
+    ArenaTemp    scratch = ScratchGet(&arena, 1);
+    String8      src_dir = GhciSession_SrcDir(scratch.arena, uri);
+    GhciSession *session = GhciSession_GetOrStart(src_dir, Str8(null, 0));
+    if (session) GhciSession_Stop(session);
     ScratchRelease(scratch);
 
     DocStore_Close(uri);
@@ -417,10 +431,10 @@ static void handle_hover(Arena *arena, RPCMessage *msg) {
     }
     String8 word = Str8Copy(arena, word_tmp); /* copy before scratch release */
 
-    String8     src_dir = MhsSession_SrcDir(scratch.arena, uri);
-    MhsSession *session = MhsSession_GetOrStart(src_dir, Str8(null, 0));
-    String8     type    = session ? MhsSession_Type(session, arena, word)
-                                  : Str8(null, 0);
+    String8      src_dir = GhciSession_SrcDir(scratch.arena, uri);
+    GhciSession *session = GhciSession_GetOrStart(src_dir, Str8(null, 0));
+    String8      type    = session ? GhciSession_Type(session, arena, word)
+                                   : Str8(null, 0);
     ScratchRelease(scratch);
 
     /* build code and track which module defined the symbol */
@@ -432,14 +446,14 @@ static void handle_hover(Arena *arena, RPCMessage *msg) {
         /* attribute to whichever file defines it */
         IndexSym *isym = GlobalIndex_Lookup(word);
         mod_name = isym ? isym->module_name
-                        : MhsSession_ModuleName(arena, doc->content, uri);
+                        : GhciSession_ModuleName(arena, doc->content, uri);
     } else if (doc->tree) {
         ArenaTemp scratch2 = ScratchGet(&arena, 1);
         SymTable tbl = SymTable_Build(scratch2.arena, doc->tree, doc->content);
         Symbol  *sym = SymTable_Lookup(&tbl, word);
         if (sym && sym->type_sig.size) {
             code     = Str8Copy(arena, sym->type_sig);
-            mod_name = MhsSession_ModuleName(arena, doc->content, uri);
+            mod_name = GhciSession_ModuleName(arena, doc->content, uri);
         }
         ScratchRelease(scratch2);
     }
@@ -1352,19 +1366,12 @@ global HandlerEntry g_handlers[] = {
 
 /* ---- public ---- */
 
-void LSP_Init(TSCtx *ts_ctx, Arena *doc_arena, String8 mhs_path) {
+void LSP_Init(TSCtx *ts_ctx, Arena *doc_arena, String8 ghci_path) {
     g_ts         = ts_ctx;
-    g_mhs_path   = mhs_path;
     g_perm_arena = doc_arena;
     DocStore_Init(doc_arena);
-    MhsSessionStore_Init(doc_arena, mhs_path);
+    GhciSessionStore_Init(doc_arena, ghci_path);
     GlobalIndex_Init(ts_ctx);
-
-    ArenaTemp scratch = ScratchGet(null, 0);
-    g_shadow_dir = Str8Cat2(g_perm_arena, Str8Lit("/tmp/hsls-lite-"),
-                            Str8FromI64(scratch.arena, (i64)OS_GetPid()));
-    OS_MkDir(g_shadow_dir);
-    ScratchRelease(scratch);
 
     RPC_ThreadInit();
 

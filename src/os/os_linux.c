@@ -215,8 +215,7 @@ OS_ProcHandle OS_ProcSpawn(String8 path, String8 *argv, u32 argc) {
     if (pid == 0) {
         dup2(stdin_pipe[0],  STDIN_FILENO);
         dup2(stdout_pipe[1], STDOUT_FILENO);
-        int devnull = open("/dev/null", O_WRONLY);
-        if (devnull >= 0) { dup2(devnull, STDERR_FILENO); close(devnull); }
+        dup2(stdout_pipe[1], STDERR_FILENO);
         close(stdin_pipe[1]);
         close(stdout_pipe[0]);
         execvp((char*)path_z, args);

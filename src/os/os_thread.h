@@ -15,6 +15,7 @@ void        OS_ThreadJoin(OS_Thread *t);
 OS_Mutex   *OS_MutexAlloc(void);
 void        OS_MutexFree(OS_Mutex *m);
 void        OS_MutexLock(OS_Mutex *m);
+b32         OS_MutexTryLock(OS_Mutex *m);
 void        OS_MutexUnlock(OS_Mutex *m);
 
 OS_CondVar *OS_CondVarAlloc(void);

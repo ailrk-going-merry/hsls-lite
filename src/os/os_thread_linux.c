@@ -61,6 +61,10 @@ void OS_MutexLock(OS_Mutex *m) {
     pthread_mutex_lock(&m->m);
 }
 
+b32 OS_MutexTryLock(OS_Mutex *m) {
+    return pthread_mutex_trylock(&m->m) == 0 ? b_true : b_false;
+}
+
 void OS_MutexUnlock(OS_Mutex *m) {
     pthread_mutex_unlock(&m->m);
 }
